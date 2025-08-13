@@ -1,0 +1,156 @@
+// send_imessage_debug6.jxa
+ObjC.import('stdlib');
+
+function log(s){ console.log(`[DEBUG] ${s}`); }
+function err(s,e){ console.log(`[ERROR] ${s}: ${e?.message ?? String(e)}`); }
+function stack(s,e){ console.log(`[STACK] ${s}:\n${e?.stack ?? '(no stack)'}`); }
+function safe(label, fn, rethrow=true){ try{ log(`Start: ${label}`); return fn(); } catch(e){ err(label,e); stack(label,e); if(rethrow) throw e; } }
+
+function getProp(o,k){ try{ return (typeof o[k]==='function') ? o[k]() : o[k]; } catch{ return undefined; } }
+function sleep(s){ Application.currentApplication().doShellScript(`sleep ${Math.max(0,Math.min(5,s))}`); }
+
+// ---------- handle normalization ----------
+function peelColon(s){
+  // take the rightmost colon piece ("UUID:+1510..." -> "+1510...")
+  if (typeof s !== 'string') return '';
+  if (!s.includes(':')) return s.trim();
+  const seg = s.split(':').pop().trim();
+  return seg || s.trim();
+}
+function digitsOnly(s){ return (s||'').replace(/[^\d]/g,''); }
+function normPhoneDigits(d){
+  const ds = digitsOnly(d);
+  // prefer last 10–15 digits; then drop leading 1 from 11-digit US
+  const tail = ds.slice(-15); // keep tail to avoid UUID junk up front
+  return tail.replace(/^1(\d{10})$/, '$1');
+}
+function looksLikeEmail(s){ return typeof s==='string' && s.includes('@'); }
+function normHandleRaw(s){
+  if (looksLikeEmail(s)) return s.trim().toLowerCase();
+  return normPhoneDigits(s);
+}
+function extractHandle(p){
+  // never String(p) directly; probe → stringify guarded → peel last segment
+  if (typeof p === 'string') return peelColon(p);
+  if (typeof p === 'number') return String(p);
+  if (!p) return '';
+  const props = ['value','id','handle','address','name'];
+  for (const k of props){
+    const v = getProp(p,k);
+    if (typeof v === 'string' && v) return peelColon(v);
+  }
+  try {
+    const s = p.toString();
+    if (typeof s === 'string' && s) return peelColon(s);
+  } catch {}
+  return '';
+}
+
+// ---------- bootstrap ----------
+const Messages = safe('Get Messages application', () => {
+  const app = Application('Messages'); app.includeStandardAdditions = true; return app;
+}, false);
+
+safe('Launch/activate Messages', () => { try{ if (!Messages.running()) Messages.launch(); }catch{} Messages.activate(); }, false);
+safe('Wait for Messages initialization', () => { for (let i=0;i<6;i++){ try{ Messages.windows(); return; } catch{} sleep(0.5);} }, false);
+
+// ---------- args ----------
+const argv = safe('Parse arguments', () => {
+  const a = $.NSProcessInfo.processInfo.arguments, out = [];
+  for (let i=4;i<a.count;i++) out.push(ObjC.unwrap(a.objectAtIndex(i)));
+  return out;
+});
+if (!argv || argv.length < 2){ console.log('[ERROR] Usage: osascript -l JavaScript send_imessage_debug6.jxa "recipient" "message"'); $.exit(1); }
+const recipientRaw = argv[0];
+const recipientNorm = normHandleRaw(recipientRaw);
+const messageText  = argv.slice(1).join(' ').trim();
+log(`Recipient(raw): ${recipientRaw}`);
+log(`Recipient(norm): ${recipientNorm}`);
+log(`Message: ${messageText}`);
+
+// ---------- services (non-fatal if broken) ----------
+function getServicesMulti(){
+  try{ const s1 = Messages.services(); if (s1) return s1; }catch(e){ err('services() call', e); }
+  try{ const s2 = Messages.services;   if (s2) return (typeof s2 === 'function' ? s2() : s2); }catch(e){ err('services property', e); }
+  try{ const s3 = Messages['services'] && Messages['services'](); if (s3) return s3; }catch(e){ err('services bracket call', e); }
+  return null;
+}
+safe('Get services (multi-strategy)', () => getServicesMulti(), false);
+
+// ---------- chat helpers ----------
+function participantsOfChat(c){
+  try{
+    const raw = getProp(c,'participants');
+    const arr = Array.isArray(raw) ? raw : [].concat(raw || []);
+    const peeled = arr.map(extractHandle);
+    const norms = peeled.map(normHandleRaw);
+    return { peeled, norms };
+  } catch(e){
+    err('participantsOfChat', e); return { peeled: [], norms: [] };
+  }
+}
+
+const chat = safe('Resolve chat', () => {
+  const chats = Messages.chats();
+  const total = chats ? chats.length : 0;
+  log(`Existing chats count: ${total}`);
+
+  // Peek a few
+  const peekN = Math.min(5,total);
+  for (let i=0;i<peekN;i++){
+    try{
+      const { peeled, norms } = participantsOfChat(chats[i]);
+      console.log(`[DEBUG] Chat[${i}] participants(peeled): ${peeled.join(' | ')}`);
+      console.log(`[DEBUG] Chat[${i}] participants(norm):   ${norms.join(' | ')}`);
+    } catch(e){ err(`Peek chat ${i}`, e); }
+  }
+
+  // Find match
+  for (let i=0;i<total;i++){
+    try{
+      const { peeled, norms } = participantsOfChat(chats[i]);
+
+      // strict match
+      if (norms.includes(recipientNorm)){
+        console.log(`[DEBUG] Matched by strict norm at chat ${i}`);
+        return chats[i];
+      }
+
+      // fallback: compare last 10 digits of any participant against last 10 of recipient
+      const rec10 = recipientNorm.slice(-10);
+      const any10 = peeled.map(h => normPhoneDigits(h).slice(-10));
+      if (rec10 && any10.includes(rec10)){
+        console.log(`[DEBUG] Matched by last-10 fallback at chat ${i}`);
+        return chats[i];
+      }
+    } catch(e){ err(`Scan chat ${i}`, e); }
+  }
+
+  throw new Error('No matching chat found and services API is unavailable to create one. Start the thread once manually or enable UI fallback.');
+});
+
+// ---------- send ----------
+safe('Send message', () => { Messages.send(messageText, { to: chat }); });
+
+console.log('[DEBUG] DONE: Message sent successfully.');
+
+// ---------- optional UI fallback ----------
+// If you *don’t* have an existing chat and services() is broken,
+// uncomment this block as a last resort (requires Accessibility for System Events).
+/*
+try {
+  const SE = Application('System Events'); SE.includeStandardAdditions = true;
+  log('UI fallback: opening new message and sending');
+  Messages.activate(); sleep(0.3);
+  SE.keystroke('n', { using: 'command down' });
+  sleep(0.3);
+  SE.keystroke(recipientRaw);
+  SE.keyCode(36); // Enter to select recipient
+  sleep(0.6);
+  SE.keystroke(messageText);
+  SE.keyCode(36); // Enter to send
+  console.log('[DEBUG] UI fallback: sent via keystrokes.');
+} catch (e) {
+  err('UI fallback failed', e); stack('UI fallback failed', e);
+}
+*/
